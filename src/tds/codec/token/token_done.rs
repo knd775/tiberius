@@ -80,7 +80,8 @@ impl TokenDone {
         }
     }
 
-    /// The statement's row count, when the server sent one.
+    /// The statement's row count, when the server sent one. The field only
+    /// holds a count when the DONE_COUNT status bit is set (MS-TDS §2.2.7.6).
     pub(crate) fn row_count(&self) -> Option<u64> {
         self.status
             .contains(DoneStatus::Count)
@@ -88,13 +89,7 @@ impl TokenDone {
     }
 
     pub(crate) fn rows(&self) -> u64 {
-        // The row count is only meaningful when the DONE_COUNT status bit is
-        // set (MS-TDS §2.2.7.6); otherwise the field is not a valid count.
-        if self.status.contains(DoneStatus::Count) {
-            self.done_rows
-        } else {
-            0
-        }
+        self.row_count().unwrap_or(0)
     }
 }
 

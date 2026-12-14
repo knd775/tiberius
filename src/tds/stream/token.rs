@@ -145,7 +145,7 @@ pub enum ReceivedToken {
     TabName(TokenTabName),
     EnvChange(TokenEnvChange),
     // Informational messages are logged at DEBUG on decode, and
-    // `QueryStream::with_messages` hands them to the caller.
+    // `Client::simple_query_with_messages` hands them to the caller.
     Info(TokenInfo),
     // Consumed for its `tds_version` during login (see `get_login_ack`); the
     // remaining fields are retained for debugging but not otherwise read.

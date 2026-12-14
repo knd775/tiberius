@@ -21,7 +21,7 @@ use crate::{
     result::ExecuteResult,
     tds::{
         codec::{self, IteratorJoin},
-        stream::{QueryStream, TokenStream},
+        stream::{MessageStream, QueryStream, TokenStream},
     },
     BulkLoadRequest, MetaDataColumn, SqlReadBytes, ToSql,
 };
@@ -292,6 +292,67 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         result.forward_to_metadata().await?;
 
         Ok(result)
+    }
+
+    /// Execute a batch like [`simple_query`], with a stream that also yields
+    /// the server's informational messages, such as `PRINT` output, and each
+    /// statement's row count, in the order the server sent them.
+    ///
+    /// Unlike [`simple_query`], this returns once the batch is sent rather than
+    /// at its first result set, so a batch that prints progress before it
+    /// selects anything shows it as it arrives. An error the server reports
+    /// comes from the stream.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use tiberius::{Config, QueryEvent};
+    /// # use tokio_util::compat::TokioAsyncWriteCompatExt;
+    /// # use std::env;
+    /// # use futures_util::stream::TryStreamExt;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let c_str = env::var("TIBERIUS_TEST_CONNECTION_STRING").unwrap_or(
+    /// #     "server=tcp:localhost,1433;integratedSecurity=true;TrustServerCertificate=true".to_owned(),
+    /// # );
+    /// # let config = Config::from_ado_string(&c_str)?;
+    /// # let tcp = tokio::net::TcpStream::connect(config.get_addr()).await?;
+    /// # tcp.set_nodelay(true)?;
+    /// # let mut client = tiberius::Client::connect(config, tcp.compat_write()).await?;
+    /// let mut stream = client
+    ///     .simple_query_with_messages("PRINT 'starting'; SELECT 1 AS n")
+    ///     .await?;
+    ///
+    /// // Message("starting"), Item(Metadata), Item(Row), RowsAffected(1)
+    /// while let Some(event) = stream.try_next().await? {
+    ///     match event {
+    ///         QueryEvent::Message(info) => println!("{}", info.message()),
+    ///         QueryEvent::RowsAffected(n) => println!("({n} rows affected)"),
+    ///         QueryEvent::Item(_) => {}
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`simple_query`]: #method.simple_query
+    pub async fn simple_query_with_messages<'a, 'b>(
+        &'a mut self,
+        query: impl Into<Cow<'b, str>>,
+    ) -> crate::Result<MessageStream<'a>>
+    where
+        'a: 'b,
+    {
+        self.connection.flush_stream().await?;
+
+        let req = BatchRequest::new(query, self.connection.context().transaction_descriptor());
+
+        let id = self.connection.context_mut().next_packet_id();
+        self.connection.send(PacketHeader::batch(id), req).await?;
+
+        let ts = TokenStream::new(&mut self.connection);
+
+        Ok(MessageStream::new(QueryStream::new(ts.try_unfold())))
     }
 
     /// Execute a `BULK INSERT` statement, efficiently storing a large number of

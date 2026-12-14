@@ -6,7 +6,6 @@ use futures_util::{
     stream::{BoxStream, Peekable, Stream, StreamExt, TryStreamExt},
 };
 use std::{
-    collections::VecDeque,
     fmt::Debug,
     pin::Pin,
     sync::Arc,
@@ -94,9 +93,6 @@ pub struct QueryStream<'a> {
     token_stream: Peekable<BoxStream<'a, crate::Result<ReceivedToken>>>,
     columns: Option<Arc<Vec<Column>>>,
     result_set_index: Option<usize>,
-    /// Messages and row counts passed over while looking for metadata, kept for
-    /// a [`MessageStream`] to hand out first.
-    skipped: VecDeque<QueryEvent>,
 }
 
 impl<'a> Debug for QueryStream<'a> {
@@ -116,17 +112,7 @@ impl<'a> QueryStream<'a> {
             token_stream: token_stream.peekable(),
             columns: None,
             result_set_index: None,
-            skipped: VecDeque::new(),
         }
-    }
-
-    /// Takes the next token off the stream without yielding it, keeping it if
-    /// it's a message or a row count.
-    async fn skip_token(&mut self) -> crate::Result<()> {
-        if let Some(event) = self.token_stream.try_next().await?.and_then(extra) {
-            self.skipped.push_back(event);
-        }
-        Ok(())
     }
 
     /// Moves the stream forward until having result metadata, stream end or an
@@ -141,7 +127,9 @@ impl<'a> QueryStream<'a> {
 
             match item {
                 Some(ReceivedToken::NewResultset(_)) => break,
-                Some(_) => self.skip_token().await?,
+                Some(_) => {
+                    self.token_stream.try_next().await?;
+                }
                 None => break,
             }
         }
@@ -218,7 +206,7 @@ impl<'a> QueryStream<'a> {
                         break;
                     }
                     _ => {
-                        self.skip_token().await?;
+                        self.token_stream.try_next().await?;
                         continue;
                     }
                 },
@@ -254,66 +242,12 @@ impl<'a> QueryStream<'a> {
         Ok(results.next())
     }
 
-    /// Convert the stream into one that also yields the server's informational
-    /// messages, such as `PRINT` output, and each statement's row count, in the
-    /// order the server sent them. A plain `QueryStream` skips both.
-    ///
-    /// Messages sent before the first result set are kept, so a stream from
-    /// [`Client::simple_query`] still yields them first.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// # use tiberius::{Config, QueryEvent};
-    /// # use tokio_util::compat::TokioAsyncWriteCompatExt;
-    /// # use std::env;
-    /// # use futures_util::stream::TryStreamExt;
-    /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let c_str = env::var("TIBERIUS_TEST_CONNECTION_STRING").unwrap_or(
-    /// #     "server=tcp:localhost,1433;integratedSecurity=true;TrustServerCertificate=true".to_owned(),
-    /// # );
-    /// # let config = Config::from_ado_string(&c_str)?;
-    /// # let tcp = tokio::net::TcpStream::connect(config.get_addr()).await?;
-    /// # tcp.set_nodelay(true)?;
-    /// # let mut client = tiberius::Client::connect(config, tcp.compat_write()).await?;
-    /// let mut stream = client
-    ///     .simple_query("PRINT 'starting'; SELECT 1 AS n")
-    ///     .await?
-    ///     .with_messages();
-    ///
-    /// // - Message("starting")
-    /// // - Item(Metadata) and Item(Row) from `SELECT 1`
-    /// // - RowsAffected(1)
-    /// while let Some(event) = stream.try_next().await? {
-    ///     match event {
-    ///         QueryEvent::Message(info) => println!("{}", info.message()),
-    ///         QueryEvent::RowsAffected(n) => println!("({n} rows affected)"),
-    ///         QueryEvent::Item(_) => {}
-    ///     }
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// [`Client::simple_query`]: crate::Client::simple_query
-    pub fn with_messages(self) -> MessageStream<'a> {
-        MessageStream { inner: self }
-    }
-
+    /// The next row, metadata, message or row count. A plain `QueryStream`
+    /// passes over the last two.
     fn poll_event(
         &mut self,
         cx: &mut task::Context<'_>,
-        messages: bool,
     ) -> Poll<Option<crate::Result<QueryEvent>>> {
-        if messages {
-            if let Some(event) = self.skipped.pop_front() {
-                return Poll::Ready(Some(Ok(event)));
-            }
-        } else {
-            self.skipped.clear();
-        }
-
         loop {
             let token = match ready!(self.token_stream.poll_next_unpin(cx)) {
                 Some(res) => res?,
@@ -358,11 +292,10 @@ impl<'a> QueryStream<'a> {
 
                     Poll::Ready(Some(Ok(QueryEvent::Item(QueryItem::Row(row)))))
                 }
-                token if messages => match extra(token) {
+                token => match extra(token) {
                     Some(event) => Poll::Ready(Some(Ok(event))),
                     None => continue,
                 },
-                _ => continue,
             };
         }
     }
@@ -506,7 +439,7 @@ impl<'a> Stream for QueryStream<'a> {
         let this = self.get_mut();
 
         loop {
-            return match ready!(this.poll_event(cx, false)) {
+            return match ready!(this.poll_event(cx)) {
                 Some(Ok(QueryEvent::Item(item))) => Poll::Ready(Some(Ok(item))),
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => Poll::Ready(Some(Err(e))),
@@ -528,17 +461,19 @@ pub enum QueryEvent {
     RowsAffected(u64),
 }
 
-/// A [`QueryStream`] that also yields the server's messages and row counts.
-/// See [`QueryStream::with_messages`].
+/// A [`QueryStream`] that also yields the server's informational messages, such
+/// as `PRINT` output, and each statement's row count, in the order the server
+/// sent them. See [`Client::simple_query_with_messages`].
+///
+/// [`Client::simple_query_with_messages`]: crate::Client::simple_query_with_messages
+#[derive(Debug)]
 pub struct MessageStream<'a> {
     inner: QueryStream<'a>,
 }
 
-impl<'a> Debug for MessageStream<'a> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MessageStream")
-            .field("inner", &self.inner)
-            .finish()
+impl<'a> MessageStream<'a> {
+    pub(crate) fn new(inner: QueryStream<'a>) -> Self {
+        Self { inner }
     }
 }
 
@@ -546,7 +481,7 @@ impl<'a> Stream for MessageStream<'a> {
     type Item = crate::Result<QueryEvent>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().inner.poll_event(cx, true)
+        self.get_mut().inner.poll_event(cx)
     }
 }
 
@@ -838,23 +773,8 @@ mod tests {
 
     mod messages {
         use super::*;
-        use crate::tds::codec::{
-            BaseMetaDataColumn, FixedLenType, MetaDataColumn, TokenColMetaData, TokenDone, TypeInfo,
-        };
-        use futures_util::stream::{StreamExt, TryStreamExt};
-        use std::borrow::Cow;
-
-        fn token_meta() -> ReceivedToken {
-            let col = MetaDataColumn {
-                base: BaseMetaDataColumn {
-                    flags: enumflags2::BitFlags::empty(),
-                    ty: TypeInfo::FixedLen(FixedLenType::Int4),
-                    table_name: None,
-                },
-                col_name: Cow::Borrowed("n"),
-            };
-            ReceivedToken::NewResultset(Arc::new(TokenColMetaData { columns: vec![col] }))
-        }
+        use crate::tds::codec::TokenDone;
+        use futures_util::stream::TryStreamExt;
 
         fn token_info(message: &str) -> ReceivedToken {
             ReceivedToken::Info(TokenInfo {
@@ -874,21 +794,12 @@ mod tests {
             vec![
                 token_info("a"),
                 ReceivedToken::Done(TokenDone::with_count(3)),
-                token_meta(),
-                ReceivedToken::Row(TokenRow::new()),
+                token_meta("n"),
+                token_row(),
                 ReceivedToken::Done(TokenDone::with_count(1)),
                 token_info("b"),
                 ReceivedToken::Done(TokenDone::default()),
             ]
-        }
-
-        async fn query_stream(tokens: Vec<ReceivedToken>) -> QueryStream<'static> {
-            let s = stream::iter(tokens.into_iter().map(Ok::<_, crate::Error>));
-            let mut stream = QueryStream::new(s.boxed());
-            // As `Client::simple_query` does, which passes over the first PRINT
-            // and UPDATE count.
-            stream.forward_to_metadata().await.unwrap();
-            stream
         }
 
         fn describe(event: QueryEvent) -> String {
@@ -902,9 +813,7 @@ mod tests {
 
         #[tokio::test]
         async fn yields_messages_and_counts_in_server_order() {
-            let events: Vec<String> = query_stream(batch())
-                .await
-                .with_messages()
+            let events: Vec<String> = MessageStream::new(query_stream(batch()))
                 .map_ok(describe)
                 .try_collect()
                 .await
@@ -925,7 +834,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_plain_stream_still_skips_them() {
-            let items: Vec<QueryItem> = query_stream(batch()).await.try_collect().await.unwrap();
+            let items: Vec<QueryItem> = query_stream(batch()).try_collect().await.unwrap();
 
             assert_eq!(items.len(), 2);
             assert!(items[0].as_metadata().is_some());

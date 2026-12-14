@@ -2,10 +2,10 @@ use super::token_error::decode_error_info_body;
 use crate::SqlReadBytes;
 
 /// An informational message from the server, such as the output of `PRINT` or
-/// a `RAISERROR` with a severity of 10 or lower. [`QueryStream::with_messages`]
+/// a `RAISERROR` with a severity of 10 or lower. [`Client::simple_query_with_messages`]
 /// hands these to the caller.
 ///
-/// [`QueryStream::with_messages`]: crate::QueryStream::with_messages
+/// [`Client::simple_query_with_messages`]: crate::Client::simple_query_with_messages
 #[derive(Debug, Clone)]
 pub struct TokenInfo {
     /// info number
