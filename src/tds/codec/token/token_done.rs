@@ -71,6 +71,22 @@ impl TokenDone {
         self.status.contains(DoneStatus::Attention)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_count(rows: u64) -> Self {
+        Self {
+            status: DoneStatus::Count | DoneStatus::More,
+            cur_cmd: 0,
+            done_rows: rows,
+        }
+    }
+
+    /// The statement's row count, when the server sent one.
+    pub(crate) fn row_count(&self) -> Option<u64> {
+        self.status
+            .contains(DoneStatus::Count)
+            .then_some(self.done_rows)
+    }
+
     pub(crate) fn rows(&self) -> u64 {
         // The row count is only meaningful when the DONE_COUNT status bit is
         // set (MS-TDS §2.2.7.6); otherwise the field is not a valid count.

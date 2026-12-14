@@ -1,11 +1,12 @@
 use super::token_error::decode_error_info_body;
 use crate::SqlReadBytes;
 
-// Fields are decoded from the INFO token and logged at DEBUG on receipt, but
-// are not otherwise read; retained for `Debug` diagnostics and future surfacing
-// of server informational messages to callers.
-#[allow(dead_code)]
-#[derive(Debug)]
+/// An informational message from the server, such as the output of `PRINT` or
+/// a `RAISERROR` with a severity of 10 or lower. [`QueryStream::with_messages`]
+/// hands these to the caller.
+///
+/// [`QueryStream::with_messages`]: crate::QueryStream::with_messages
+#[derive(Debug, Clone)]
 pub struct TokenInfo {
     /// info number
     pub(crate) number: u32,
@@ -38,6 +39,44 @@ impl TokenInfo {
             procedure: body.procedure,
             line: body.line,
         })
+    }
+
+    /// The message number, see descriptions from [the manual]. `PRINT` uses 0.
+    ///
+    /// [the manual]: https://docs.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors?view=sql-server-ver15
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    /// The state, used as a modifier to the message number.
+    pub fn state(&self) -> u8 {
+        self.state
+    }
+
+    /// The class (severity) of the message, 10 or lower.
+    pub fn class(&self) -> u8 {
+        self.class
+    }
+
+    /// The message text.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The server name.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The name of the stored procedure that sent the message, if any.
+    pub fn procedure(&self) -> &str {
+        &self.procedure
+    }
+
+    /// The line in the SQL batch or stored procedure that sent the message.
+    /// Line numbers begin at 1, and 0 means the line doesn't apply.
+    pub fn line(&self) -> u32 {
+        self.line
     }
 }
 
